@@ -63,7 +63,9 @@ dependencies {
     // YouTube extraction (same library used by the NewPipe app)
     implementation("com.github.teamnewpipe:NewPipeExtractor:v0.26.4")
 
-    // Audio transcoding to MP3 (last published release; project is no longer
-    // maintained but the Maven Central artifact remains fully usable)
-    implementation("com.arthenica:ffmpeg-kit-audio:6.0-2")
+    // Audio transcoding to MP3. The original com.arthenica:ffmpeg-kit-*
+    // artifacts were pulled from Maven Central after the project's 2025
+    // retirement; this is a community re-publish (full-GPL build, includes
+    // libmp3lame) of the same FFmpegKit codebase.
+    implementation("io.github.xch168:ffmpeg-kit-full-gpl:1.0.2")
 }
