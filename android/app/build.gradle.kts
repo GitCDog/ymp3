@@ -65,7 +65,9 @@ dependencies {
 
     // Audio transcoding to MP3. The original com.arthenica:ffmpeg-kit-*
     // artifacts were pulled from Maven Central after the project's 2025
-    // retirement; this is a community re-publish (full-GPL build, includes
-    // libmp3lame) of the same FFmpegKit codebase.
-    implementation("io.github.xch168:ffmpeg-kit-full-gpl:1.0.2")
+    // retirement. This is a community rebuild of the same FFmpegKit codebase
+    // (same com.arthenica.ffmpegkit Java API, verified to contain real
+    // native libraries built with libmp3lame support, updated for Android's
+    // 16 KB page size requirement).
+    implementation("com.moizhassan.ffmpeg:ffmpeg-kit-16kb:6.1.1")
 }
