@@ -26,7 +26,10 @@ def _clean_title(title: str) -> str:
 def _rename_hook(info: dict) -> None:
     if info.get("status") != "finished":
         return
-    path = Path(info["filename"]).with_suffix(".mp3")
+    filename = info.get("filename") or info.get("filepath")
+    if not filename:
+        return
+    path = Path(filename).with_suffix(".mp3")
     if not path.exists():
         return
     raw_title = info.get("title", path.stem)
