@@ -19,3 +19,7 @@ fun cleanTitle(rawTitle: String): String {
     val safe = INVALID_FILENAME_CHARS.replace(withoutNoise, "_").trim()
     return safe.ifBlank { "audio" }
 }
+
+/** File name (without extension) for a song read from a screenshot. */
+fun fileNameFor(artist: String, title: String): String =
+    INVALID_FILENAME_CHARS.replace("$artist - $title", "_").trim().take(120)

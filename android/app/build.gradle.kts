@@ -11,8 +11,8 @@ android {
         applicationId = "com.ymp3.downloader"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "2.0"
     }
 
     buildFeatures {
@@ -24,6 +24,7 @@ android {
     }
 
     compileOptions {
+        isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
@@ -44,6 +45,9 @@ android {
 }
 
 dependencies {
+    // NewPipeExtractor uses Java APIs that older Android versions lack
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.0.4")
+
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-compose:1.9.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.3")
@@ -61,7 +65,7 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     // YouTube extraction (same library used by the NewPipe app)
-    implementation("com.github.teamnewpipe:NewPipeExtractor:v0.26.4")
+    implementation("com.github.teamnewpipe:NewPipeExtractor:v0.27.1")
 
     // Audio transcoding to MP3. The original com.arthenica:ffmpeg-kit-*
     // artifacts were pulled from Maven Central after the project's 2025

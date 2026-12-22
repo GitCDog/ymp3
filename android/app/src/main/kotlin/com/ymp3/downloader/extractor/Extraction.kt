@@ -2,7 +2,9 @@ package com.ymp3.downloader.extractor
 
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.ServiceList
+import org.schabi.newpipe.extractor.search.SearchExtractor.NothingFoundException
 import org.schabi.newpipe.extractor.stream.AudioStream
+import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 
@@ -22,19 +24,34 @@ object Extraction {
         return StreamInfo.getInfo(ServiceList.YouTube, url)
     }
 
-    /** Searches YouTube for [query] and returns the URL of the first video, or null if nothing was found. */
+    /**
+     * Searches YouTube Music first (returns the official track, not a music video), then normal
+     * YouTube. Each search may fail on its own, e.g. with "results may be inappropriate".
+     */
     fun searchFirstStreamUrl(query: String): String? {
         ensureInit()
-        val extractor = ServiceList.YouTube.getSearchExtractor(query)
-        extractor.fetchPage()
-        return extractor.initialPage.items
-            .filterIsInstance<StreamInfoItem>()
-            .firstOrNull()
-            ?.url
+        var lastError: Exception? = null
+        for (filter in listOf("music_songs", "videos")) {
+            try {
+                val extractor = ServiceList.YouTube.getSearchExtractor(query, listOf(filter), "")
+                extractor.fetchPage()
+                extractor.initialPage.items
+                    .filterIsInstance<StreamInfoItem>()
+                    .firstOrNull()
+                    ?.let { return it.url }
+            } catch (e: NothingFoundException) {
+                // try the next search
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        lastError?.let { throw it }
+        return null
     }
 
     fun bestAudioStream(info: StreamInfo): AudioStream {
-        val streams = info.audioStreams
+        // only plain HTTP files can be downloaded in pieces
+        val streams = info.audioStreams.filter { it.isUrl && it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
         require(streams.isNotEmpty()) { "Kein Audio-Stream für dieses Video gefunden" }
         return streams.maxByOrNull { it.averageBitrate } ?: streams.first()
     }

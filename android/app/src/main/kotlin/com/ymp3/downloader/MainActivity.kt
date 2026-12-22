@@ -25,7 +25,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    DownloadScreen(sharedTextState = sharedTextState, sharedImageState = sharedImageState)
+                    DownloadScreen(sharedText = sharedTextState, sharedImage = sharedImageState)
                 }
             }
         }

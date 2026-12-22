@@ -8,102 +8,82 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExposedDropdownMenuBox
-import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.State
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
+import com.ymp3.downloader.SongItem
+import com.ymp3.downloader.SongRepository
+import com.ymp3.downloader.Status
 import com.ymp3.downloader.YtDownloadService
 import com.ymp3.downloader.ocr.ScreenshotReader
 import com.ymp3.downloader.util.FolderStore
 import com.ymp3.downloader.util.SavedFolder
-import com.ymp3.downloader.util.parseSongLines
+import com.ymp3.downloader.util.Song
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalMaterial3Api::class)
+private val GREEN = Color(0xFF2E7D32)
+
 @Composable
-fun DownloadScreen(sharedTextState: State<String?>, sharedImageState: State<Uri?>) {
+fun DownloadScreen(sharedText: MutableState<String?>, sharedImage: MutableState<Uri?>) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val folderStore = remember { FolderStore(context) }
+    val items by SongRepository.items.collectAsState()
 
-    var songsText by remember { mutableStateOf("") }
-    var folders by remember { mutableStateOf(folderStore.list()) }
-    var selectedFolder by remember { mutableStateOf(folders.firstOrNull()) }
-    var expanded by remember { mutableStateOf(false) }
-    var statusText by remember { mutableStateOf<String?>(null) }
+    var folder by remember { mutableStateOf(folderStore.list().firstOrNull()) }
+    var manual by remember { mutableStateOf("") }
+    var message by remember { mutableStateOf<String?>(null) }
     var reading by remember { mutableStateOf(false) }
+    // ids that wait for the user to pick a folder before they can start
+    var waiting by remember { mutableStateOf<List<Long>>(emptyList()) }
 
-    fun readScreenshot(uri: Uri) {
-        scope.launch {
-            reading = true
-            statusText = "Lese Screenshot ..."
-            try {
-                val lines = parseSongLines(ScreenshotReader.readText(context, uri))
-                if (lines.isEmpty()) {
-                    statusText = "Keine Songnamen im Screenshot erkannt"
-                } else {
-                    songsText = (listOf(songsText.trimEnd()) + lines)
-                        .filter { it.isNotBlank() }
-                        .joinToString("\n")
-                    statusText = "${lines.size} Zeilen erkannt – prüfen und dann „Alle laden“ tippen"
-                }
-            } catch (e: Exception) {
-                statusText = "Screenshot konnte nicht gelesen werden: ${e.message ?: e.javaClass.simpleName}"
-            } finally {
-                reading = false
-            }
+    fun start(ids: List<Long>, target: SavedFolder) {
+        if (ids.isEmpty()) return
+        ids.forEach { id ->
+            SongRepository.change(id) { it.copy(status = Status.QUEUED, progress = 0f, error = null) }
         }
-    }
-
-    LaunchedEffect(sharedTextState.value) {
-        sharedTextState.value?.let { songsText = it }
-    }
-
-    LaunchedEffect(sharedImageState.value) {
-        sharedImageState.value?.let { readScreenshot(it) }
-    }
-
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        val permissionLauncher = rememberLauncherForActivityResult(
-            ActivityResultContracts.RequestPermission()
-        ) { /* no-op: notification is a nice-to-have, download works either way */ }
-        LaunchedEffect(Unit) {
-            val granted = ContextCompat.checkSelfPermission(
-                context, android.Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                permissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
-    }
-
-    val imagePicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.GetContent()
-    ) { uri: Uri? ->
-        if (uri != null) readScreenshot(uri)
+        val intent = Intent(context, YtDownloadService::class.java)
+            .putExtra(YtDownloadService.EXTRA_IDS, ids.toLongArray())
+            .putExtra(YtDownloadService.EXTRA_FOLDER_URI, target.uri)
+        ContextCompat.startForegroundService(context, intent)
+        message = null
     }
 
     val folderPicker = rememberLauncherForActivityResult(
@@ -119,96 +99,213 @@ fun DownloadScreen(sharedTextState: State<String?>, sharedImageState: State<Uri?
                 ?: "Ordner"
             val saved = SavedFolder(treeUri.toString(), name)
             folderStore.add(saved)
-            folders = folderStore.list()
-            selectedFolder = saved
+            folder = saved
+            start(waiting, saved)
+        }
+        waiting = emptyList()
+    }
+
+    fun load(ids: List<Long>) {
+        val target = folder
+        if (target == null) {
+            waiting = ids
+            folderPicker.launch(null)
+        } else {
+            start(ids, target)
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
-    ) {
-        Text("YouTube zu MP3", style = MaterialTheme.typography.headlineSmall)
+    fun readScreenshot(uri: Uri) {
+        scope.launch {
+            reading = true
+            message = "Lese Screenshot ..."
+            message = try {
+                val songs = ScreenshotReader.readSongs(context, uri)
+                val added = SongRepository.add(songs)
+                when {
+                    songs.isEmpty() -> "Keine Songs im Screenshot erkannt"
+                    added == 0 -> "Diese Songs stehen schon in der Liste"
+                    else -> "$added Songs erkannt"
+                }
+            } catch (e: Exception) {
+                "Screenshot konnte nicht gelesen werden: ${e.message ?: e.javaClass.simpleName}"
+            }
+            reading = false
+        }
+    }
 
-        OutlinedButton(
+    // shared content is consumed once, so a rotation does not add it again
+    LaunchedEffect(sharedText.value) {
+        sharedText.value?.let {
+            SongRepository.add(listOf(Song(it.trim(), "")))
+            sharedText.value = null
+        }
+    }
+    LaunchedEffect(sharedImage.value) {
+        sharedImage.value?.let {
+            sharedImage.value = null
+            readScreenshot(it)
+        }
+    }
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val permissionLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.RequestPermission()
+        ) { /* the notification is nice to have, downloads work without it */ }
+        LaunchedEffect(Unit) {
+            val granted = ContextCompat.checkSelfPermission(
+                context, android.Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) permissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    val imagePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri: Uri? -> if (uri != null) readScreenshot(uri) }
+
+    val pending = items.filter { it.selected && !it.isBusy && !it.isFinished }
+    val busy = items.count { it.isBusy }
+    val done = items.count { it.isFinished }
+    val failed = items.count { it.status == Status.FAILED }
+
+    Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 16.dp)) {
+        Spacer(Modifier.height(12.dp))
+        Button(
             onClick = { imagePicker.launch("image/*") },
             enabled = !reading,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Screenshot einlesen")
+            modifier = Modifier.fillMaxWidth().height(52.dp)
+        ) { Text("Screenshot wählen", fontSize = 17.sp) }
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = manual,
+                onValueChange = { manual = it },
+                placeholder = { Text("oder Song / YouTube-Link") },
+                singleLine = true,
+                modifier = Modifier.weight(1f).padding(vertical = 8.dp)
+            )
+            Spacer(Modifier.width(8.dp))
+            OutlinedButton(
+                enabled = manual.isNotBlank(),
+                onClick = {
+                    SongRepository.add(listOf(Song(manual.trim(), "")))
+                    manual = ""
+                }
+            ) { Text("+") }
         }
 
-        OutlinedTextField(
-            value = songsText,
-            onValueChange = { songsText = it },
-            label = { Text("YouTube-Links oder Songnamen (eine Zeile pro Song)") },
-            minLines = 4,
-            modifier = Modifier.fillMaxWidth()
-        )
+        message?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
 
-        ExposedDropdownMenuBox(
-            expanded = expanded,
-            onExpandedChange = { expanded = it }
-        ) {
-            OutlinedTextField(
-                value = selectedFolder?.name ?: "Ordner wählen",
-                onValueChange = {},
-                readOnly = true,
-                label = { Text("Zielordner") },
-                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
-                modifier = Modifier
-                    .menuAnchor()
-                    .fillMaxWidth()
+        if (items.isEmpty()) {
+            Text(
+                "Wähle einen Screenshot deiner Songliste.\nDie Songs erscheinen hier zum Abhaken.",
+                textAlign = TextAlign.Center,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.fillMaxWidth().padding(top = 48.dp)
             )
-            ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                folders.forEach { folder ->
-                    DropdownMenuItem(
-                        text = { Text(folder.name) },
-                        onClick = {
-                            selectedFolder = folder
-                            expanded = false
-                        }
-                    )
-                }
-                DropdownMenuItem(
-                    text = { Text("+ Ordner hinzufügen ...") },
-                    onClick = {
-                        expanded = false
-                        folderPicker.launch(null)
-                    }
+            Spacer(Modifier.weight(1f))
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    buildString {
+                        append("$done von ${items.size} geladen")
+                        if (failed > 0) append(", $failed Fehler")
+                    },
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
                 )
+                TextButton(onClick = { SongRepository.selectAll(items.any { !it.selected }) }) {
+                    Text(if (items.any { !it.selected }) "Alle" else "Keine")
+                }
+                TextButton(onClick = { SongRepository.clear(); message = null }, enabled = busy == 0) {
+                    Text("Leeren")
+                }
+            }
+            LazyColumn(Modifier.weight(1f)) {
+                items(items, key = { it.id }) { item ->
+                    SongRow(item, onRetry = { load(listOf(item.id)) })
+                    HorizontalDivider()
+                }
             }
         }
 
+        TextButton(onClick = { folderPicker.launch(null) }, modifier = Modifier.fillMaxWidth()) {
+            Text(
+                folder?.let { "Speicherordner: ${it.name}  (ändern)" } ?: "Speicherordner wählen",
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
         Button(
-            onClick = {
-                val folder = selectedFolder
-                val items = songsText.lines().map { it.trim() }.filter { it.isNotEmpty() }
-                when {
-                    items.isEmpty() -> statusText = "Bitte Links oder Songnamen eingeben"
-                    folder == null -> statusText = "Bitte einen Zielordner wählen"
-                    else -> {
-                        statusText = "${items.size} Einträge werden geladen – Fortschritt siehe Benachrichtigung"
-                        val serviceIntent = Intent(context, YtDownloadService::class.java).apply {
-                            putStringArrayListExtra(YtDownloadService.EXTRA_ITEMS, ArrayList(items))
-                            putExtra(YtDownloadService.EXTRA_FOLDER_URI, folder.uri)
-                            putExtra(YtDownloadService.EXTRA_FOLDER_NAME, folder.name)
-                        }
-                        ContextCompat.startForegroundService(context, serviceIntent)
-                    }
-                }
-            },
-            enabled = !reading,
-            modifier = Modifier.fillMaxWidth()
+            onClick = { load(pending.map { it.id }) },
+            enabled = pending.isNotEmpty() && !reading,
+            modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp).height(56.dp)
         ) {
-            Text("Alle laden")
+            Text(
+                when {
+                    pending.isNotEmpty() -> "${pending.size} Songs laden"
+                    busy > 0 -> "Lädt ... ($busy)"
+                    done > 0 -> "Alles geladen ✓"
+                    else -> "Songs laden"
+                },
+                fontSize = 18.sp
+            )
         }
+    }
+}
 
-        statusText?.let {
-            Text(it, style = MaterialTheme.typography.bodyMedium)
+@Composable
+private fun SongRow(item: SongItem, onRetry: () -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (item.isFinished) {
+            Mark("✔", GREEN)
+        } else {
+            Checkbox(
+                checked = item.selected,
+                enabled = !item.isBusy,
+                onCheckedChange = { checked -> SongRepository.change(item.id) { it.copy(selected = checked) } }
+            )
         }
+        Spacer(Modifier.width(8.dp))
+        Column(Modifier.weight(1f)) {
+            Text(item.title, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (item.artist.isNotBlank()) {
+                Text(item.artist, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            val (label, color) = describe(item)
+            if (label.isNotEmpty()) Text(label, color = color, style = MaterialTheme.typography.bodySmall)
+            if (item.status == Status.DOWNLOADING) {
+                LinearProgressIndicator(progress = { item.progress }, modifier = Modifier.fillMaxWidth())
+            } else if (item.status == Status.SEARCHING || item.status == Status.CONVERTING) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+        }
+        if (item.status == Status.FAILED) {
+            TextButton(onClick = onRetry) { Text("Nochmal") }
+        }
+    }
+}
+
+@Composable
+private fun Mark(symbol: String, color: Color) {
+    Column(Modifier.size(48.dp), Arrangement.Center, Alignment.CenterHorizontally) {
+        Text(symbol, color = color, fontSize = 24.sp)
+    }
+}
+
+@Composable
+private fun describe(item: SongItem): Pair<String, Color> {
+    val normal = MaterialTheme.colorScheme.onSurfaceVariant
+    return when (item.status) {
+        Status.READY -> "" to normal
+        Status.QUEUED -> "Wartet ..." to normal
+        Status.SEARCHING -> "Suche Link ..." to normal
+        Status.FOUND -> "Link gefunden" to normal
+        Status.DOWNLOADING -> "Lädt ${(item.progress * 100).toInt()} %" to normal
+        Status.CONVERTING -> "Wandle in MP3 um ..." to normal
+        Status.DONE -> "Geladen" to GREEN
+        Status.EXISTS -> "War schon vorhanden" to GREEN
+        Status.FAILED -> "✖ ${item.error}" to MaterialTheme.colorScheme.error
     }
 }

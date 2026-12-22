@@ -3,11 +3,11 @@ package com.ymp3.downloader
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.documentfile.provider.DocumentFile
@@ -15,177 +15,183 @@ import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
 import com.ymp3.downloader.extractor.Extraction
 import com.ymp3.downloader.util.cleanTitle
+import com.ymp3.downloader.util.fileNameFor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
 
+/**
+ * Works through songs of [SongRepository] in two phases: first find the YouTube link of every
+ * song, then download all of them at the same time.
+ */
 class YtDownloadService : Service() {
 
-    private data class Fetched(val title: String, val rawFile: File)
-
-    private val scope = CoroutineScope(Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val httpClient = OkHttpClient()
+    private val runningBatches = AtomicInteger(0)
+    private val searchSlots = Semaphore(4)
+    // encoding is CPU bound, running all of them at once would only make the phone crawl
+    private val encodeSlots = Semaphore(3)
     private lateinit var notificationManager: NotificationManager
-    /** Shown before each notification text, e.g. "(3/12) " while working through a list. */
-    @Volatile private var progressPrefix = ""
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        createChannel()
+        notificationManager.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "Downloads", NotificationManager.IMPORTANCE_LOW)
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val items = intent?.getStringArrayListExtra(EXTRA_ITEMS)
-            ?.map { it.trim() }
-            ?.filter { it.isNotEmpty() }
-            .orEmpty()
-        val folderUriString = intent?.getStringExtra(EXTRA_FOLDER_URI)
-        val folderName = intent?.getStringExtra(EXTRA_FOLDER_NAME) ?: ""
+        startForeground(NOTIFICATION_ID, buildNotification("Starte ...", ongoing = true))
+        val ids = intent?.getLongArrayExtra(EXTRA_IDS)?.toList().orEmpty()
+        val folder = intent?.getStringExtra(EXTRA_FOLDER_URI)?.let(Uri::parse)
 
-        if (items.isEmpty() || folderUriString.isNullOrBlank()) {
-            stopSelf(startId)
-            return START_NOT_STICKY
-        }
-
-        startForeground(NOTIFICATION_ID, buildNotification("Starte ${items.size} Download(s) ...", ongoing = true))
-
+        runningBatches.incrementAndGet()
         scope.launch {
-            val folderUri = Uri.parse(folderUriString)
-            val failures = mutableListOf<String>()
-            var processed = 0
             try {
-                items.forEachIndexed { index, item ->
-                    progressPrefix = "(${index + 1}/${items.size}) "
-                    try {
-                        val url = resolveUrl(item)
-                        if (url == null) {
-                            failures += "$item (nicht gefunden)"
-                            return@forEachIndexed
-                        }
-                        runDownload(url, folderUri, folderName)
-                        processed++
-                    } catch (e: Exception) {
-                        failures += "$item (${e.message ?: e.javaClass.simpleName})"
-                    }
-                }
-                val summary = "Fertig: $processed von ${items.size} verarbeitet" +
-                    if (failures.isEmpty()) "" else ". Nicht geladen: " + failures.joinToString("; ")
-                progressPrefix = ""
-                notify(summary, ongoing = false)
-            } catch (e: Exception) {
-                notify("Fehler: ${e.message ?: e.javaClass.simpleName}", ongoing = false)
+                if (folder != null) runBatch(ids, folder)
             } finally {
-                stopForeground(STOP_FOREGROUND_DETACH)
-                stopSelf(startId)
+                if (runningBatches.decrementAndGet() == 0) {
+                    notificationManager.notify(NOTIFICATION_ID, buildNotification(summary(), ongoing = false))
+                    stopForeground(STOP_FOREGROUND_DETACH)
+                    stopSelf()
+                }
             }
         }
-
         return START_NOT_STICKY
     }
 
-    /** A YouTube link is used as is; anything else is treated as a song name and searched on YouTube. */
-    private fun resolveUrl(item: String): String? {
-        if (item.contains("youtube.com", ignoreCase = true) || item.contains("youtu.be", ignoreCase = true)) {
-            return if (item.startsWith("http", ignoreCase = true)) item else "https://$item"
-        }
-        notify("Suche: $item", ongoing = true)
-        return Extraction.searchFirstStreamUrl(item)
+    private suspend fun runBatch(ids: List<Long>, folder: Uri) = coroutineScope {
+        val existing = DocumentFile.fromTreeUri(this@YtDownloadService, folder)
+            ?.listFiles()?.mapNotNull { it.name?.lowercase() }?.toSet().orEmpty()
+
+        // phase 1: all links
+        val found = ids.map { id ->
+            async { searchSlots.withPermit { findLink(id, existing) } }
+        }.awaitAll().filterNotNull()
+
+        // phase 2: all downloads at once
+        found.map { id -> async { download(id, folder) } }.awaitAll()
     }
 
-    private fun runDownload(url: String, folderUri: Uri, folderName: String) {
-        val tag = System.currentTimeMillis()
-        // null = file already exists in the target folder, nothing to do
-        val fetched = withRetry { fetchAndDownload(url, folderUri, tag) } ?: return
-        val mp3File = File(cacheDir, "ymp3_out_$tag.mp3")
-
-        try {
-            notify("Wandle in MP3 um: ${fetched.title}", ongoing = true)
-            transcodeToMp3(fetched.rawFile, mp3File)
-
-            notify("Speichere in $folderName ...", ongoing = true)
-            saveToFolder(folderUri, mp3File, "${fetched.title}.mp3")
-
-            notify("Fertig: ${fetched.title}.mp3 in $folderName", ongoing = false)
-        } finally {
-            fetched.rawFile.delete()
-            mp3File.delete()
-        }
-    }
-
-    /** Resolves the stream (URLs can expire, so each attempt re-fetches) and downloads it. */
-    private fun fetchAndDownload(url: String, folderUri: Uri, tag: Long): Fetched? {
-        notify("Suche Audiospur ...", ongoing = true)
-        val info = Extraction.fetch(url)
-        val audioStream = Extraction.bestAudioStream(info)
-        val title = cleanTitle(info.name ?: "audio")
-
-        if (fileExists(folderUri, "$title.mp3")) {
-            notify("Schon vorhanden: $title.mp3", ongoing = false)
+    /** Returns the id if the song still has to be downloaded. */
+    private suspend fun findLink(id: Long, existing: Set<String>): Long? {
+        val item = SongRepository.get(id) ?: return null
+        // songs from a screenshot have a known file name, no need to search if it is there
+        if (item.artist.isNotBlank() && "${fileNameFor(item.artist, item.title)}.mp3".lowercase() in existing) {
+            update(id, Status.EXISTS)
             return null
         }
-
-        val extension = audioStream.format?.suffix ?: "m4a"
-        val rawFile = File(cacheDir, "ymp3_raw_$tag.$extension")
-        notify("Lade Audio herunter: $title", ongoing = true)
-        downloadTo(audioStream.content, rawFile, title)
-        return Fetched(title, rawFile)
+        update(id, Status.SEARCHING)
+        return try {
+            val url = retrying { linkFor(item) }
+            if (url == null) {
+                fail(id, "Auf YouTube nicht gefunden")
+                null
+            } else {
+                SongRepository.change(id) { it.copy(status = Status.FOUND, url = url) }
+                refreshNotification()
+                id
+            }
+        } catch (e: Exception) {
+            fail(id, readable(e))
+            null
+        }
     }
 
-    private fun <T> withRetry(block: () -> T): T {
+    private fun linkFor(item: SongItem): String? {
+        val text = item.title
+        if (item.artist.isBlank() && (text.contains("youtube.com", true) || text.contains("youtu.be", true))) {
+            val link = text.substring(text.indexOf("http").coerceAtLeast(0))
+            return if (link.startsWith("http", true)) link else "https://$link"
+        }
+        return Extraction.searchFirstStreamUrl("${item.artist} ${item.title}".trim())
+    }
+
+    private suspend fun download(id: Long, folder: Uri) {
+        val url = SongRepository.get(id)?.url ?: return
+        val raw = File(cacheDir, "ymp3_raw_$id")
+        val mp3 = File(cacheDir, "ymp3_out_$id.mp3")
+        try {
+            update(id, Status.DOWNLOADING)
+            // YouTube rejects some stream links at random (HTTP 403), a fresh link usually works
+            val videoTitle = retrying {
+                val info = Extraction.fetch(url)
+                downloadInPieces(Extraction.bestAudioStream(info).content, raw, id)
+                info.name ?: "audio"
+            }
+            val item = SongRepository.get(id) ?: return
+            val isLink = item.artist.isBlank() && item.title.contains("youtu", ignoreCase = true)
+            val name = when {
+                item.artist.isNotBlank() -> fileNameFor(item.artist, item.title)
+                else -> cleanTitle(videoTitle)
+            }
+            // show the real title instead of the pasted link
+            if (isLink) SongRepository.change(id) { it.copy(title = name) }
+
+            update(id, Status.CONVERTING)
+            val saved = encodeSlots.withPermit {
+                transcodeToMp3(raw, mp3)
+                saveToFolder(folder, mp3, "$name.mp3")
+            }
+            update(id, if (saved) Status.DONE else Status.EXISTS)
+        } catch (e: Exception) {
+            fail(id, readable(e))
+        } finally {
+            raw.delete()
+            mp3.delete()
+        }
+    }
+
+    private suspend fun <T> retrying(block: () -> T): T {
         var attempt = 1
         while (true) {
             try {
                 return block()
             } catch (e: IOException) {
                 if (attempt >= MAX_ATTEMPTS) throw e
-                notify("Verbindungsproblem, neuer Versuch ${attempt + 1} von $MAX_ATTEMPTS ...", ongoing = true)
-                Thread.sleep(attempt * 3000L)
+                delay(attempt * 1000L)
                 attempt++
             }
         }
     }
 
-    private fun fileExists(folderUri: Uri, fileName: String): Boolean =
-        DocumentFile.fromTreeUri(this, folderUri)?.findFile(fileName) != null
-
-    private fun downloadTo(url: String, target: File, title: String) {
-        val request = Request.Builder().url(url).build()
-        httpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IOException("HTTP ${response.code} beim Herunterladen")
-            }
-            val body = response.body ?: throw IOException("Leere Antwort beim Herunterladen")
-            val total = body.contentLength()
-            body.byteStream().use { input ->
-                FileOutputStream(target).use { output ->
-                    val buffer = ByteArray(64 * 1024)
-                    var copied = 0L
-                    var lastPercent = -1
-                    var lastNotifyMs = 0L
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read == -1) break
-                        output.write(buffer, 0, read)
-                        copied += read
-                        if (total > 0) {
-                            val percent = (copied * 100 / total).toInt()
-                            val now = System.currentTimeMillis()
-                            if (percent != lastPercent && now - lastNotifyMs >= 1000) {
-                                lastPercent = percent
-                                lastNotifyMs = now
-                                notify("Lade Audio herunter: $title ($percent %)", ongoing = true)
-                            }
-                        }
-                    }
+    /** YouTube slows a single large request down to a crawl, small ranges run at full speed. */
+    private fun downloadInPieces(url: String, target: File, id: Long) {
+        FileOutputStream(target).use { output ->
+            var position = 0L
+            var total = Long.MAX_VALUE
+            while (position < total) {
+                val request = Request.Builder().url(url)
+                    .header("Range", "bytes=$position-${position + PIECE_SIZE - 1}")
+                    .build()
+                httpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+                    val bytes = response.body?.bytes() ?: throw IOException("Leere Antwort")
+                    if (bytes.isEmpty()) throw IOException("Leere Antwort")
+                    output.write(bytes)
+                    position += bytes.size
+                    total = response.header("Content-Range")?.substringAfter('/')?.toLongOrNull()
+                        ?: position // server sent the whole file
                 }
+                val progress = (position.toFloat() / total).coerceIn(0f, 1f)
+                SongRepository.change(id) { it.copy(progress = progress) }
             }
         }
     }
@@ -194,52 +200,84 @@ class YtDownloadService : Service() {
         val command = "-y -i \"${input.absolutePath}\" -vn -codec:a libmp3lame -b:a 320k \"${output.absolutePath}\""
         val session = FFmpegKit.execute(command)
         if (!ReturnCode.isSuccess(session.returnCode)) {
-            throw IllegalStateException("FFmpeg-Fehler (Code ${session.returnCode})")
+            throw IllegalStateException("Umwandlung fehlgeschlagen (Code ${session.returnCode})")
         }
     }
 
-    private fun saveToFolder(folderUri: Uri, sourceFile: File, fileName: String) {
-        val dir = DocumentFile.fromTreeUri(this, folderUri)
+    /** Returns false if the file was already there. */
+    @Synchronized
+    private fun saveToFolder(folder: Uri, source: File, fileName: String): Boolean {
+        val dir = DocumentFile.fromTreeUri(this, folder)
             ?: throw IllegalStateException("Zielordner nicht gefunden")
+        if (dir.findFile(fileName) != null) return false
         val target = dir.createFile("audio/mpeg", fileName)
-            ?: throw IllegalStateException("Datei konnte im Zielordner nicht angelegt werden")
-        val output = contentResolver.openOutputStream(target.uri)
-            ?: throw IllegalStateException("Zieldatei konnte nicht geschrieben werden")
-        output.use { out ->
-            sourceFile.inputStream().use { input -> input.copyTo(out) }
+            ?: throw IllegalStateException("Datei konnte nicht angelegt werden")
+        try {
+            val output = contentResolver.openOutputStream(target.uri)
+                ?: throw IllegalStateException("Datei konnte nicht geschrieben werden")
+            output.use { out -> source.inputStream().use { it.copyTo(out) } }
+        } catch (e: Exception) {
+            target.delete()
+            throw e
         }
+        return true
     }
 
-    private fun notify(text: String, ongoing: Boolean) {
-        notificationManager.notify(NOTIFICATION_ID, buildNotification(progressPrefix + text, ongoing))
+    private fun update(id: Long, status: Status) {
+        SongRepository.change(id) { it.copy(status = status, progress = 0f, error = null) }
+        refreshNotification()
+    }
+
+    private fun fail(id: Long, reason: String) {
+        SongRepository.change(id) { it.copy(status = Status.FAILED, error = reason) }
+        refreshNotification()
+    }
+
+    private fun readable(e: Exception): String = when {
+        e.message?.contains("403") == true -> "YouTube hat den Download blockiert"
+        e is java.net.UnknownHostException -> "Keine Internetverbindung"
+        e is IOException -> "Netzwerkfehler: ${e.message}"
+        else -> e.message ?: e.javaClass.simpleName
+    }
+
+    private fun summary(): String {
+        val items = SongRepository.items.value
+        val failed = items.count { it.status == Status.FAILED }
+        val done = items.count { it.isFinished }
+        return if (failed == 0) "Fertig: $done Songs" else "Fertig: $done Songs, $failed fehlgeschlagen"
+    }
+
+    private fun refreshNotification() {
+        val items = SongRepository.items.value
+        val active = items.count { it.isBusy }
+        val done = items.count { it.isFinished }
+        notificationManager.notify(
+            NOTIFICATION_ID, buildNotification("$done fertig, $active laufen", ongoing = true)
+        )
     }
 
     private fun buildNotification(text: String, ongoing: Boolean): Notification {
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+        )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.app_name))
             .setContentText(text)
+            .setContentIntent(open)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setOngoing(ongoing)
+            .setOnlyAlertOnce(true)
             .setAutoCancel(!ongoing)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
     }
 
-    private fun createChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID, "Downloads", NotificationManager.IMPORTANCE_LOW
-            )
-            notificationManager.createNotificationChannel(channel)
-        }
-    }
-
     companion object {
-        const val EXTRA_ITEMS = "extra_items"
+        const val EXTRA_IDS = "extra_ids"
         const val EXTRA_FOLDER_URI = "extra_folder_uri"
-        const val EXTRA_FOLDER_NAME = "extra_folder_name"
         private const val CHANNEL_ID = "ymp3_downloads"
         private const val NOTIFICATION_ID = 42
-        private const val MAX_ATTEMPTS = 3
+        private const val MAX_ATTEMPTS = 6
+        private const val PIECE_SIZE = 512 * 1024L
     }
 }
