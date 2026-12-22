@@ -4,6 +4,7 @@ import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.StreamInfo
+import org.schabi.newpipe.extractor.stream.StreamInfoItem
 
 object Extraction {
     private var initialized = false
@@ -19,6 +20,17 @@ object Extraction {
     fun fetch(url: String): StreamInfo {
         ensureInit()
         return StreamInfo.getInfo(ServiceList.YouTube, url)
+    }
+
+    /** Searches YouTube for [query] and returns the URL of the first video, or null if nothing was found. */
+    fun searchFirstStreamUrl(query: String): String? {
+        ensureInit()
+        val extractor = ServiceList.YouTube.getSearchExtractor(query)
+        extractor.fetchPage()
+        return extractor.initialPage.items
+            .filterIsInstance<StreamInfoItem>()
+            .firstOrNull()
+            ?.url
     }
 
     fun bestAudioStream(info: StreamInfo): AudioStream {

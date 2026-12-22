@@ -11,12 +11,15 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -25,6 +28,7 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -32,23 +36,54 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
 import com.ymp3.downloader.YtDownloadService
+import com.ymp3.downloader.ocr.ScreenshotReader
 import com.ymp3.downloader.util.FolderStore
 import com.ymp3.downloader.util.SavedFolder
+import com.ymp3.downloader.util.parseSongLines
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun DownloadScreen(sharedUrlState: State<String?>) {
+fun DownloadScreen(sharedTextState: State<String?>, sharedImageState: State<Uri?>) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val folderStore = remember { FolderStore(context) }
 
-    var url by remember { mutableStateOf("") }
+    var songsText by remember { mutableStateOf("") }
     var folders by remember { mutableStateOf(folderStore.list()) }
     var selectedFolder by remember { mutableStateOf(folders.firstOrNull()) }
     var expanded by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf<String?>(null) }
+    var reading by remember { mutableStateOf(false) }
 
-    LaunchedEffect(sharedUrlState.value) {
-        sharedUrlState.value?.let { url = it }
+    fun readScreenshot(uri: Uri) {
+        scope.launch {
+            reading = true
+            statusText = "Lese Screenshot ..."
+            try {
+                val lines = parseSongLines(ScreenshotReader.readText(context, uri))
+                if (lines.isEmpty()) {
+                    statusText = "Keine Songnamen im Screenshot erkannt"
+                } else {
+                    songsText = (listOf(songsText.trimEnd()) + lines)
+                        .filter { it.isNotBlank() }
+                        .joinToString("\n")
+                    statusText = "${lines.size} Zeilen erkannt – prüfen und dann „Alle laden“ tippen"
+                }
+            } catch (e: Exception) {
+                statusText = "Screenshot konnte nicht gelesen werden: ${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                reading = false
+            }
+        }
+    }
+
+    LaunchedEffect(sharedTextState.value) {
+        sharedTextState.value?.let { songsText = it }
+    }
+
+    LaunchedEffect(sharedImageState.value) {
+        sharedImageState.value?.let { readScreenshot(it) }
     }
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -63,6 +98,12 @@ fun DownloadScreen(sharedUrlState: State<String?>) {
                 permissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
             }
         }
+    }
+
+    val imagePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri != null) readScreenshot(uri)
     }
 
     val folderPicker = rememberLauncherForActivityResult(
@@ -86,16 +127,25 @@ fun DownloadScreen(sharedUrlState: State<String?>) {
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         Text("YouTube zu MP3", style = MaterialTheme.typography.headlineSmall)
 
+        OutlinedButton(
+            onClick = { imagePicker.launch("image/*") },
+            enabled = !reading,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Screenshot einlesen")
+        }
+
         OutlinedTextField(
-            value = url,
-            onValueChange = { url = it },
-            label = { Text("YouTube-Link") },
-            singleLine = true,
+            value = songsText,
+            onValueChange = { songsText = it },
+            label = { Text("YouTube-Links oder Songnamen (eine Zeile pro Song)") },
+            minLines = 4,
             modifier = Modifier.fillMaxWidth()
         )
 
@@ -136,13 +186,14 @@ fun DownloadScreen(sharedUrlState: State<String?>) {
         Button(
             onClick = {
                 val folder = selectedFolder
+                val items = songsText.lines().map { it.trim() }.filter { it.isNotEmpty() }
                 when {
-                    url.isBlank() -> statusText = "Bitte einen YouTube-Link eingeben"
+                    items.isEmpty() -> statusText = "Bitte Links oder Songnamen eingeben"
                     folder == null -> statusText = "Bitte einen Zielordner wählen"
                     else -> {
-                        statusText = "Download gestartet – Fortschritt siehe Benachrichtigung"
+                        statusText = "${items.size} Einträge werden geladen – Fortschritt siehe Benachrichtigung"
                         val serviceIntent = Intent(context, YtDownloadService::class.java).apply {
-                            putExtra(YtDownloadService.EXTRA_URL, url.trim())
+                            putStringArrayListExtra(YtDownloadService.EXTRA_ITEMS, ArrayList(items))
                             putExtra(YtDownloadService.EXTRA_FOLDER_URI, folder.uri)
                             putExtra(YtDownloadService.EXTRA_FOLDER_NAME, folder.name)
                         }
@@ -150,9 +201,10 @@ fun DownloadScreen(sharedUrlState: State<String?>) {
                     }
                 }
             },
+            enabled = !reading,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text("Download starten")
+            Text("Alle laden")
         }
 
         statusText?.let {

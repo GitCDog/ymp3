@@ -70,4 +70,7 @@ dependencies {
     // native libraries built with libmp3lame support, updated for Android's
     // 16 KB page size requirement).
     implementation("com.moizhassan.ffmpeg:ffmpeg-kit-16kb:6.1.1")
+
+    // On-device text recognition for song lists in screenshots (no server, no network)
+    implementation("com.google.mlkit:text-recognition:16.0.1")
 }

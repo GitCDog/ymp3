@@ -31,6 +31,8 @@ class YtDownloadService : Service() {
     private val scope = CoroutineScope(Dispatchers.IO)
     private val httpClient = OkHttpClient()
     private lateinit var notificationManager: NotificationManager
+    /** Shown before each notification text, e.g. "(3/12) " while working through a list. */
+    @Volatile private var progressPrefix = ""
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -41,20 +43,43 @@ class YtDownloadService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val url = intent?.getStringExtra(EXTRA_URL)
+        val items = intent?.getStringArrayListExtra(EXTRA_ITEMS)
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            .orEmpty()
         val folderUriString = intent?.getStringExtra(EXTRA_FOLDER_URI)
         val folderName = intent?.getStringExtra(EXTRA_FOLDER_NAME) ?: ""
 
-        if (url.isNullOrBlank() || folderUriString.isNullOrBlank()) {
+        if (items.isEmpty() || folderUriString.isNullOrBlank()) {
             stopSelf(startId)
             return START_NOT_STICKY
         }
 
-        startForeground(NOTIFICATION_ID, buildNotification("Lade herunter ...", ongoing = true))
+        startForeground(NOTIFICATION_ID, buildNotification("Starte ${items.size} Download(s) ...", ongoing = true))
 
         scope.launch {
+            val folderUri = Uri.parse(folderUriString)
+            val failures = mutableListOf<String>()
+            var processed = 0
             try {
-                runDownload(url, Uri.parse(folderUriString), folderName)
+                items.forEachIndexed { index, item ->
+                    progressPrefix = "(${index + 1}/${items.size}) "
+                    try {
+                        val url = resolveUrl(item)
+                        if (url == null) {
+                            failures += "$item (nicht gefunden)"
+                            return@forEachIndexed
+                        }
+                        runDownload(url, folderUri, folderName)
+                        processed++
+                    } catch (e: Exception) {
+                        failures += "$item (${e.message ?: e.javaClass.simpleName})"
+                    }
+                }
+                val summary = "Fertig: $processed von ${items.size} verarbeitet" +
+                    if (failures.isEmpty()) "" else ". Nicht geladen: " + failures.joinToString("; ")
+                progressPrefix = ""
+                notify(summary, ongoing = false)
             } catch (e: Exception) {
                 notify("Fehler: ${e.message ?: e.javaClass.simpleName}", ongoing = false)
             } finally {
@@ -64,6 +89,15 @@ class YtDownloadService : Service() {
         }
 
         return START_NOT_STICKY
+    }
+
+    /** A YouTube link is used as is; anything else is treated as a song name and searched on YouTube. */
+    private fun resolveUrl(item: String): String? {
+        if (item.contains("youtube.com", ignoreCase = true) || item.contains("youtu.be", ignoreCase = true)) {
+            return if (item.startsWith("http", ignoreCase = true)) item else "https://$item"
+        }
+        notify("Suche: $item", ongoing = true)
+        return Extraction.searchFirstStreamUrl(item)
     }
 
     private fun runDownload(url: String, folderUri: Uri, folderName: String) {
@@ -177,7 +211,7 @@ class YtDownloadService : Service() {
     }
 
     private fun notify(text: String, ongoing: Boolean) {
-        notificationManager.notify(NOTIFICATION_ID, buildNotification(text, ongoing))
+        notificationManager.notify(NOTIFICATION_ID, buildNotification(progressPrefix + text, ongoing))
     }
 
     private fun buildNotification(text: String, ongoing: Boolean): Notification {
@@ -201,7 +235,7 @@ class YtDownloadService : Service() {
     }
 
     companion object {
-        const val EXTRA_URL = "extra_url"
+        const val EXTRA_ITEMS = "extra_items"
         const val EXTRA_FOLDER_URI = "extra_folder_uri"
         const val EXTRA_FOLDER_NAME = "extra_folder_name"
         private const val CHANNEL_ID = "ymp3_downloads"

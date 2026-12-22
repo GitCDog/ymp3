@@ -1,6 +1,8 @@
 package com.ymp3.downloader
 
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -13,16 +15,17 @@ import com.ymp3.downloader.ui.DownloadScreen
 
 class MainActivity : ComponentActivity() {
 
-    private val sharedUrlState = mutableStateOf<String?>(null)
+    private val sharedTextState = mutableStateOf<String?>(null)
+    private val sharedImageState = mutableStateOf<Uri?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        sharedUrlState.value = extractSharedUrl(intent)
+        handleShare(intent)
 
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    DownloadScreen(sharedUrlState = sharedUrlState)
+                    DownloadScreen(sharedTextState = sharedTextState, sharedImageState = sharedImageState)
                 }
             }
         }
@@ -31,13 +34,23 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        sharedUrlState.value = extractSharedUrl(intent)
+        handleShare(intent)
     }
 
-    private fun extractSharedUrl(intent: Intent?): String? {
-        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
-            return intent.getStringExtra(Intent.EXTRA_TEXT)
+    private fun handleShare(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND) return
+        val type = intent.type ?: return
+        when {
+            type == "text/plain" -> sharedTextState.value = intent.getStringExtra(Intent.EXTRA_TEXT)
+            type.startsWith("image/") -> sharedImageState.value = sharedImageUri(intent)
         }
-        return null
     }
+
+    private fun sharedImageUri(intent: Intent): Uri? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
+        }
 }
