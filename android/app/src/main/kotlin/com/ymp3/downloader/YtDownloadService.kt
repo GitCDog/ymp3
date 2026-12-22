@@ -22,8 +22,11 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 
 class YtDownloadService : Service() {
+
+    private data class Fetched(val title: String, val rawFile: File)
 
     private val scope = CoroutineScope(Dispatchers.IO)
     private val httpClient = OkHttpClient()
@@ -64,43 +67,90 @@ class YtDownloadService : Service() {
     }
 
     private fun runDownload(url: String, folderUri: Uri, folderName: String) {
+        val tag = System.currentTimeMillis()
+        // null = file already exists in the target folder, nothing to do
+        val fetched = withRetry { fetchAndDownload(url, folderUri, tag) } ?: return
+        val mp3File = File(cacheDir, "ymp3_out_$tag.mp3")
+
+        try {
+            notify("Wandle in MP3 um: ${fetched.title}", ongoing = true)
+            transcodeToMp3(fetched.rawFile, mp3File)
+
+            notify("Speichere in $folderName ...", ongoing = true)
+            saveToFolder(folderUri, mp3File, "${fetched.title}.mp3")
+
+            notify("Fertig: ${fetched.title}.mp3 in $folderName", ongoing = false)
+        } finally {
+            fetched.rawFile.delete()
+            mp3File.delete()
+        }
+    }
+
+    /** Resolves the stream (URLs can expire, so each attempt re-fetches) and downloads it. */
+    private fun fetchAndDownload(url: String, folderUri: Uri, tag: Long): Fetched? {
         notify("Suche Audiospur ...", ongoing = true)
         val info = Extraction.fetch(url)
         val audioStream = Extraction.bestAudioStream(info)
         val title = cleanTitle(info.name ?: "audio")
 
-        val tag = System.currentTimeMillis()
+        if (fileExists(folderUri, "$title.mp3")) {
+            notify("Schon vorhanden: $title.mp3", ongoing = false)
+            return null
+        }
+
         val extension = audioStream.format?.suffix ?: "m4a"
         val rawFile = File(cacheDir, "ymp3_raw_$tag.$extension")
-        val mp3File = File(cacheDir, "ymp3_out_$tag.mp3")
+        notify("Lade Audio herunter: $title", ongoing = true)
+        downloadTo(audioStream.content, rawFile, title)
+        return Fetched(title, rawFile)
+    }
 
-        try {
-            notify("Lade Audio herunter: $title", ongoing = true)
-            downloadTo(audioStream.content, rawFile)
-
-            notify("Wandle in MP3 um: $title", ongoing = true)
-            transcodeToMp3(rawFile, mp3File)
-
-            notify("Speichere in $folderName ...", ongoing = true)
-            saveToFolder(folderUri, mp3File, "$title.mp3")
-
-            notify("Fertig: $title.mp3 in $folderName", ongoing = false)
-        } finally {
-            rawFile.delete()
-            mp3File.delete()
+    private fun <T> withRetry(block: () -> T): T {
+        var attempt = 1
+        while (true) {
+            try {
+                return block()
+            } catch (e: IOException) {
+                if (attempt >= MAX_ATTEMPTS) throw e
+                notify("Verbindungsproblem, neuer Versuch ${attempt + 1} von $MAX_ATTEMPTS ...", ongoing = true)
+                Thread.sleep(attempt * 3000L)
+                attempt++
+            }
         }
     }
 
-    private fun downloadTo(url: String, target: File) {
+    private fun fileExists(folderUri: Uri, fileName: String): Boolean =
+        DocumentFile.fromTreeUri(this, folderUri)?.findFile(fileName) != null
+
+    private fun downloadTo(url: String, target: File, title: String) {
         val request = Request.Builder().url(url).build()
         httpClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
-                throw IllegalStateException("HTTP ${response.code} beim Herunterladen")
+                throw IOException("HTTP ${response.code} beim Herunterladen")
             }
-            val body = response.body ?: throw IllegalStateException("Leere Antwort beim Herunterladen")
+            val body = response.body ?: throw IOException("Leere Antwort beim Herunterladen")
+            val total = body.contentLength()
             body.byteStream().use { input ->
                 FileOutputStream(target).use { output ->
-                    input.copyTo(output)
+                    val buffer = ByteArray(64 * 1024)
+                    var copied = 0L
+                    var lastPercent = -1
+                    var lastNotifyMs = 0L
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        output.write(buffer, 0, read)
+                        copied += read
+                        if (total > 0) {
+                            val percent = (copied * 100 / total).toInt()
+                            val now = System.currentTimeMillis()
+                            if (percent != lastPercent && now - lastNotifyMs >= 1000) {
+                                lastPercent = percent
+                                lastNotifyMs = now
+                                notify("Lade Audio herunter: $title ($percent %)", ongoing = true)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -156,5 +206,6 @@ class YtDownloadService : Service() {
         const val EXTRA_FOLDER_NAME = "extra_folder_name"
         private const val CHANNEL_ID = "ymp3_downloads"
         private const val NOTIFICATION_ID = 42
+        private const val MAX_ATTEMPTS = 3
     }
 }
