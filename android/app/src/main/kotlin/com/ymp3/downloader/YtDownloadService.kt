@@ -14,6 +14,11 @@ import androidx.documentfile.provider.DocumentFile
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
 import com.ymp3.downloader.extractor.Extraction
+import com.ymp3.downloader.util.OTHER_FOLDER
+import com.ymp3.downloader.util.RUSSIAN_FOLDER
+import com.ymp3.downloader.util.isRussian
+import com.ymp3.downloader.util.musicFiles
+import com.ymp3.downloader.util.subfolder
 import com.ymp3.downloader.util.cleanTitle
 import com.ymp3.downloader.util.fileNameFor
 import kotlinx.coroutines.CoroutineScope
@@ -51,6 +56,7 @@ class YtDownloadService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        DownloadHistory.load(this)
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         notificationManager.createNotificationChannel(
             NotificationChannel(CHANNEL_ID, "Downloads", NotificationManager.IMPORTANCE_LOW)
@@ -79,7 +85,7 @@ class YtDownloadService : Service() {
 
     private suspend fun runBatch(ids: List<Long>, folder: Uri) = coroutineScope {
         val existing = DocumentFile.fromTreeUri(this@YtDownloadService, folder)
-            ?.listFiles()?.mapNotNull { it.name?.lowercase() }?.toSet().orEmpty()
+            ?.musicFiles()?.mapNotNull { it.name?.lowercase() }?.toSet().orEmpty()
 
         // phase 1: all links
         val found = ids.map { id ->
@@ -95,6 +101,7 @@ class YtDownloadService : Service() {
         val item = SongRepository.get(id) ?: return null
         // songs from a screenshot have a known file name, no need to search if it is there
         if (item.artist.isNotBlank() && "${fileNameFor(item.artist, item.title)}.mp3".lowercase() in existing) {
+            DownloadHistory.record(HistoryEntry(item.title, item.artist, System.currentTimeMillis()))
             update(id, Status.EXISTS)
             return null
         }
@@ -103,6 +110,14 @@ class YtDownloadService : Service() {
             val url = retrying { linkFor(item) }
             if (url == null) {
                 fail(id, "Auf YouTube nicht gefunden")
+                null
+            } else if (item.artist.isBlank() && !item.force && DownloadHistory.findUrl(url) != null) {
+                // a pasted link to a song that was downloaded before
+                val old = DownloadHistory.findUrl(url)!!
+                SongRepository.change(id) {
+                    it.copy(status = Status.ALREADY, title = old.title, artist = old.artist, loadedOn = old.date)
+                }
+                refreshNotification()
                 null
             } else {
                 SongRepository.change(id) { it.copy(status = Status.FOUND, url = url) }
@@ -131,10 +146,10 @@ class YtDownloadService : Service() {
         try {
             update(id, Status.DOWNLOADING)
             // YouTube rejects some stream links at random (HTTP 403), a fresh link usually works
-            val videoTitle = retrying {
+            val (videoTitle, uploader) = retrying {
                 val info = Extraction.fetch(url)
                 downloadInPieces(Extraction.bestAudioStream(info).content, raw, id)
-                info.name ?: "audio"
+                (info.name ?: "audio") to info.uploaderName
             }
             val item = SongRepository.get(id) ?: return
             val isLink = item.artist.isBlank() && item.title.contains("youtu", ignoreCase = true)
@@ -145,11 +160,16 @@ class YtDownloadService : Service() {
             // show the real title instead of the pasted link
             if (isLink) SongRepository.change(id) { it.copy(title = name) }
 
+            val subfolder =
+                if (isRussian(item.title, item.artist, videoTitle, uploader)) RUSSIAN_FOLDER else OTHER_FOLDER
             update(id, Status.CONVERTING)
             val saved = encodeSlots.withPermit {
                 transcodeToMp3(raw, mp3)
-                saveToFolder(folder, mp3, "$name.mp3")
+                saveToFolder(folder, subfolder, mp3, "$name.mp3")
             }
+            val title = if (item.artist.isBlank()) name else item.title
+            DownloadHistory.record(HistoryEntry(title, item.artist, System.currentTimeMillis(), url))
+            SongRepository.change(id) { it.copy(savedIn = subfolder) }
             update(id, if (saved) Status.DONE else Status.EXISTS)
         } catch (e: Exception) {
             fail(id, readable(e))
@@ -206,9 +226,11 @@ class YtDownloadService : Service() {
 
     /** Returns false if the file was already there. */
     @Synchronized
-    private fun saveToFolder(folder: Uri, source: File, fileName: String): Boolean {
-        val dir = DocumentFile.fromTreeUri(this, folder)
+    private fun saveToFolder(folder: Uri, subfolder: String, source: File, fileName: String): Boolean {
+        val music = DocumentFile.fromTreeUri(this, folder)
             ?: throw IllegalStateException("Zielordner nicht gefunden")
+        val dir = music.subfolder(subfolder) ?: music.createDirectory(subfolder)
+            ?: throw IllegalStateException("Ordner $subfolder konnte nicht angelegt werden")
         if (dir.findFile(fileName) != null) return false
         val target = dir.createFile("audio/mpeg", fileName)
             ?: throw IllegalStateException("Datei konnte nicht angelegt werden")

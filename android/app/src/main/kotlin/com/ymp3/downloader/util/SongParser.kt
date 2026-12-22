@@ -40,7 +40,8 @@ fun parseSongs(lines: List<OcrLine>, imageWidth: Int): List<Song> {
         val text = line.text.trim()
         when {
             isDateLine(text) -> flush()
-            MUSIC_BADGE.matches(text) -> block.clear()
+            // the badge closes an entry too, in case its date was not readable
+            MUSIC_BADGE.matches(text) -> if (block.size >= 2) flush() else block.clear()
             text.any { it.isLetterOrDigit() } -> block += text
         }
     }

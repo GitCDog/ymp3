@@ -26,6 +26,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -41,6 +43,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -48,6 +51,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
+import com.ymp3.downloader.DownloadHistory
+import com.ymp3.downloader.HistoryEntry
 import com.ymp3.downloader.SongItem
 import com.ymp3.downloader.SongRepository
 import com.ymp3.downloader.Status
@@ -56,18 +61,30 @@ import com.ymp3.downloader.ocr.ScreenshotReader
 import com.ymp3.downloader.util.FolderStore
 import com.ymp3.downloader.util.SavedFolder
 import com.ymp3.downloader.util.Song
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private val GREEN = Color(0xFF2E7D32)
+
+/** Where the folder picker opens. */
+private val MUSIC_FOLDER: Uri =
+    Uri.parse("content://com.android.externalstorage.documents/document/primary%3AMusic")
 
 @Composable
 fun DownloadScreen(sharedText: MutableState<String?>, sharedImage: MutableState<Uri?>) {
     val context = LocalContext.current
+    val focus = LocalFocusManager.current
     val scope = rememberCoroutineScope()
     val folderStore = remember { FolderStore(context) }
     val items by SongRepository.items.collectAsState()
 
     var folder by remember { mutableStateOf(folderStore.list().firstOrNull()) }
+    val history by DownloadHistory.entries.collectAsState()
+    var tab by remember { mutableStateOf(0) }
     var manual by remember { mutableStateOf("") }
     var message by remember { mutableStateOf<String?>(null) }
     var reading by remember { mutableStateOf(false) }
@@ -77,7 +94,7 @@ fun DownloadScreen(sharedText: MutableState<String?>, sharedImage: MutableState<
     fun start(ids: List<Long>, target: SavedFolder) {
         if (ids.isEmpty()) return
         ids.forEach { id ->
-            SongRepository.change(id) { it.copy(status = Status.QUEUED, progress = 0f, error = null) }
+            SongRepository.change(id) { it.copy(status = Status.QUEUED, progress = 0f, error = null, force = it.force || it.status == Status.ALREADY) }
         }
         val intent = Intent(context, YtDownloadService::class.java)
             .putExtra(YtDownloadService.EXTRA_IDS, ids.toLongArray())
@@ -109,23 +126,37 @@ fun DownloadScreen(sharedText: MutableState<String?>, sharedImage: MutableState<
         val target = folder
         if (target == null) {
             waiting = ids
-            folderPicker.launch(null)
+            folderPicker.launch(MUSIC_FOLDER)
         } else {
             start(ids, target)
         }
     }
 
+    // reads the folder into the history, so its songs are marked as already loaded
+    suspend fun importFolder() {
+        val target = folder ?: return
+        withContext(Dispatchers.IO) { DownloadHistory.importFolder(context, Uri.parse(target.uri)) }
+        SongRepository.markKnown()
+    }
+
+    LaunchedEffect(folder) { importFolder() }
+
     fun readScreenshot(uri: Uri) {
+        tab = 0
         scope.launch {
             reading = true
             message = "Lese Screenshot ..."
             message = try {
                 val songs = ScreenshotReader.readSongs(context, uri)
+                importFolder()
                 val added = SongRepository.add(songs)
                 when {
                     songs.isEmpty() -> "Keine Songs im Screenshot erkannt"
                     added == 0 -> "Diese Songs stehen schon in der Liste"
-                    else -> "$added Songs erkannt"
+                    else -> {
+                        val old = songs.count { DownloadHistory.find(it.title, it.artist) != null }
+                        "$added Songs erkannt" + if (old > 0) ", $old davon schon geladen" else ""
+                    }
                 }
             } catch (e: Exception) {
                 "Screenshot konnte nicht gelesen werden: ${e.message ?: e.javaClass.simpleName}"
@@ -166,10 +197,18 @@ fun DownloadScreen(sharedText: MutableState<String?>, sharedImage: MutableState<
 
     val pending = items.filter { it.selected && !it.isBusy && !it.isFinished }
     val busy = items.count { it.isBusy }
-    val done = items.count { it.isFinished }
+    val done = items.count { it.status == Status.DONE || it.status == Status.EXISTS }
+    val already = items.count { it.status == Status.ALREADY }
     val failed = items.count { it.status == Status.FAILED }
 
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 16.dp)) {
+        TabRow(selectedTabIndex = tab) {
+            Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Laden") })
+            Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Verlauf (${history.size})") })
+        }
+        if (tab == 1) {
+            HistoryList(history)
+        } else {
         Spacer(Modifier.height(12.dp))
         Button(
             onClick = { imagePicker.launch("image/*") },
@@ -191,6 +230,7 @@ fun DownloadScreen(sharedText: MutableState<String?>, sharedImage: MutableState<
                 onClick = {
                     SongRepository.add(listOf(Song(manual.trim(), "")))
                     manual = ""
+                    focus.clearFocus() // closes the keyboard, it would cover the load button
                 }
             ) { Text("+") }
         }
@@ -209,7 +249,12 @@ fun DownloadScreen(sharedText: MutableState<String?>, sharedImage: MutableState<
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     buildString {
-                        append("$done von ${items.size} geladen")
+                        if (already == items.size) {
+                            append("Alle schon geladen")
+                        } else {
+                            append("$done von ${items.size - already} geladen")
+                            if (already > 0) append(", $already übersprungen")
+                        }
                         if (failed > 0) append(", $failed Fehler")
                     },
                     fontWeight = FontWeight.Bold,
@@ -230,9 +275,9 @@ fun DownloadScreen(sharedText: MutableState<String?>, sharedImage: MutableState<
             }
         }
 
-        TextButton(onClick = { folderPicker.launch(null) }, modifier = Modifier.fillMaxWidth()) {
+        TextButton(onClick = { folderPicker.launch(MUSIC_FOLDER) }, modifier = Modifier.fillMaxWidth()) {
             Text(
-                folder?.let { "Speicherordner: ${it.name}  (ändern)" } ?: "Speicherordner wählen",
+                folder?.let { "Speicherort: ${it.name}/Kiz und /russ  (ändern)" } ?: "Music-Ordner wählen",
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -244,6 +289,7 @@ fun DownloadScreen(sharedText: MutableState<String?>, sharedImage: MutableState<
         ) {
             Text(
                 when {
+                    pending.size == 1 -> "1 Song laden"
                     pending.isNotEmpty() -> "${pending.size} Songs laden"
                     busy > 0 -> "Lädt ... ($busy)"
                     done > 0 -> "Alles geladen ✓"
@@ -252,6 +298,7 @@ fun DownloadScreen(sharedText: MutableState<String?>, sharedImage: MutableState<
                 fontSize = 18.sp
             )
         }
+        }
     }
 }
 
@@ -259,7 +306,7 @@ fun DownloadScreen(sharedText: MutableState<String?>, sharedImage: MutableState<
 private fun SongRow(item: SongItem, onRetry: () -> Unit) {
     Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         if (item.isFinished) {
-            Mark("✔", GREEN)
+            Mark("✔", if (item.status == Status.ALREADY) Color.Gray else GREEN)
         } else {
             Checkbox(
                 checked = item.selected,
@@ -281,8 +328,8 @@ private fun SongRow(item: SongItem, onRetry: () -> Unit) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
         }
-        if (item.status == Status.FAILED) {
-            TextButton(onClick = onRetry) { Text("Nochmal") }
+        if (item.status == Status.FAILED || item.status == Status.ALREADY) {
+            TextButton(onClick = onRetry) { Text(if (item.status == Status.FAILED) "Nochmal" else "Trotzdem laden") }
         }
     }
 }
@@ -304,8 +351,33 @@ private fun describe(item: SongItem): Pair<String, Color> {
         Status.FOUND -> "Link gefunden" to normal
         Status.DOWNLOADING -> "Lädt ${(item.progress * 100).toInt()} %" to normal
         Status.CONVERTING -> "Wandle in MP3 um ..." to normal
-        Status.DONE -> "Geladen" to GREEN
+        Status.DONE -> "Geladen → ${item.savedIn}" to GREEN
         Status.EXISTS -> "War schon vorhanden" to GREEN
+        Status.ALREADY -> "Schon geladen am ${day(item.loadedOn ?: 0)}" to normal
         Status.FAILED -> "✖ ${item.error}" to MaterialTheme.colorScheme.error
+    }
+}
+
+private fun day(time: Long): String = SimpleDateFormat("dd.MM.yyyy", Locale.GERMANY).format(Date(time))
+
+@Composable
+private fun HistoryList(history: List<HistoryEntry>) {
+    if (history.isEmpty()) {
+        Text(
+            "Noch nichts geladen.",
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth().padding(top = 48.dp)
+        )
+        return
+    }
+    LazyColumn(Modifier.fillMaxSize()) {
+        items(history) { entry ->
+            Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                Text(entry.title, fontWeight = FontWeight.Bold)
+                if (entry.artist.isNotBlank()) Text(entry.artist)
+                Text(day(entry.date), style = MaterialTheme.typography.bodySmall)
+            }
+            HorizontalDivider()
+        }
     }
 }

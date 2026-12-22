@@ -3,12 +3,13 @@ package com.ymp3.downloader.util
 private val UI_WORDS = setOf(
     "explicit", "shuffle", "play", "songs", "song", "alben", "album", "albums",
     "playlist", "mehr", "more", "lieder", "titel", "hinzufügen", "add", "shuffle play",
-    "heute", "gestern", "vorgestern",
+    "heute", "gestern", "vorgestern", "сегодня", "вчера",
 )
 
 private const val MONTH =
     "(?:jan(?:uary?|uar)?|feb(?:ruary|ruar)?|m(?:ä|a)r(?:z|ch)?|apr(?:il)?|ma[iy]|june?|juni|july?|juli|" +
-        "aug(?:ust)?|sept?(?:ember)?|o[ck]t(?:ober)?|nov(?:ember)?|de[zc](?:ember)?)\\.?"
+        "aug(?:ust)?|sept?(?:ember)?|o[ck]t(?:ober)?|nov(?:ember)?|de[zc](?:ember)?|" +
+        "(?:янв|фев|мар|апр|ма[йя]|июн|июл|авг|сен|окт|ноя|дек)[а-я]*)[.,]*"
 
 private const val WEEKDAY =
     "(?:montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonnabend|sonntag|" +
@@ -50,7 +51,7 @@ private val RELATIVE_TIME = Regex(
 
 /** What is left of a line like "Heute, 20:09" or "Dienstag, 22.12.2026" once the date is gone. */
 private val DATE_REMAINDER = Regex(
-    "(?:(?:heute|gestern|vorgestern|today|yesterday|am|um|at|on|uhr|$WEEKDAY)[\\s,.]*)*",
+    "(?:(?:heute|gestern|vorgestern|today|yesterday|am|um|at|on|uhr|сегодня|вчера|в|$WEEKDAY)[\\s,.]*)*",
     RegexOption.IGNORE_CASE
 )
 

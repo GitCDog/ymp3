@@ -6,17 +6,18 @@ Ordner speichert. Kein Server, kein Termux – läuft komplett lokal in der App.
 
 ## Funktionsweise
 
-- **Link-Eingabe:** entweder über den **Teilen**-Button in der YouTube-App
-  ("Teilen" → "YT zu MP3" auswählen) oder manuell ins Textfeld einfügen.
-- **Ordner-Auswahl:** Dropdown mit zuletzt benutzten Ordnern. Über
-  "+ Ordner hinzufügen ..." öffnet sich der normale Android-Ordner-Dialog;
-  einmal gewählte Ordner bleiben dauerhaft im Dropdown.
-- **Download:** Audiospur wird direkt von YouTube geladen (über
-  [NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor), die
-  gleiche Bibliothek, die auch die NewPipe-App nutzt) und mit `ffmpeg-kit`
-  zu MP3 (320 kbps) umgewandelt. Läuft als Foreground-Service mit
-  Fortschritts-Benachrichtigung, übersteht also auch, wenn die App in den
-  Hintergrund tippt.
+1. Screenshot der Songliste über **Teilen** an "YT zu MP3" schicken oder in der App
+   auf **Screenshot wählen** tippen. Einzelne Songs oder Links gehen auch von Hand.
+2. Die Songs erscheinen als Liste mit Checkbox. Bereits geladene sind markiert und
+   werden übersprungen ("Trotzdem laden" erzwingt es).
+3. **Songs laden**: erst werden alle YouTube-Links gesucht (YouTube Music zuerst),
+   dann alle Lieder gleichzeitig geladen und in MP3 (320 kbit/s) umgewandelt.
+4. Einmal den Ordner **Music** wählen: russische Titel (kyrillisch) landen in
+   `Music/russ`, alle anderen in `Music/Kiz`.
+5. Der Tab **Verlauf** zeigt alles, was je geladen wurde.
+
+Die Texterkennung läuft auf dem Handy: ML Kit für lateinische Schrift, Tesseract
+für Kyrillisch.
 
 ## Warum kein Play Store?
 
@@ -48,17 +49,9 @@ Benötigt Android SDK (compileSdk 34) und JDK 17.
 
 ## Technischer Aufbau
 
-- `MainActivity` + `ui/DownloadScreen.kt` – Compose-UI, empfängt Links auch
-  über `ACTION_SEND` (Teilen-Funktion).
-- `extractor/AppDownloader.kt` – HTTP-Anbindung (OkHttp) für
-  NewPipeExtractor.
-- `extractor/Extraction.kt` – löst einen YouTube-Link in Titel +
-  Audio-Stream auf.
-- `YtDownloadService.kt` – Foreground-Service: lädt die Audiospur herunter,
-  wandelt sie mit ffmpeg-kit in MP3 um und schreibt sie über die
-  Storage-Access-Framework-Ordnerberechtigung in den gewählten Ordner.
-- `util/FolderStore.kt` – merkt sich ausgewählte Ordner (persistente
-  URI-Berechtigungen) für das Dropdown.
-- `util/TitleSanitizer.kt` – räumt typisches Rauschen aus YouTube-Titeln
-  auf (z. B. "(Official Video)"), portiert aus dem bestehenden
-  `download.py`.
+- `ui/DownloadScreen.kt` – Oberfläche (Liste, Verlauf), `MainActivity` – Teilen-Funktion.
+- `ocr/` und `util/SongParser.kt` – Screenshot lesen, Titel und Künstler zuordnen.
+- `extractor/Extraction.kt` – Suche und Audio-Stream (NewPipeExtractor).
+- `YtDownloadService.kt` – Foreground-Service: Links suchen, parallel in Stücken laden
+  (sonst drosselt YouTube), bei HTTP 403 neuen Link holen, umwandeln, speichern.
+- `DownloadHistory.kt` – Verlauf, ergänzt aus den MP3s im Zielordner.
